@@ -112,6 +112,7 @@ import org.apache.kafka.image.MetadataImage;
 import org.apache.kafka.image.TopicsDelta;
 import org.apache.kafka.server.authorizer.AuthorizableRequestContext;
 import org.apache.kafka.server.authorizer.Authorizer;
+import org.apache.kafka.server.common.TopicIdPartition;
 import org.apache.kafka.server.record.BrokerCompressionType;
 import org.apache.kafka.server.share.persister.DeleteShareGroupStateParameters;
 import org.apache.kafka.server.share.persister.DeleteShareGroupStateResult;
@@ -1089,9 +1090,10 @@ public class GroupCoordinatorService implements GroupCoordinator {
 
     // Visibility for testing
     CompletableFuture<AlterShareGroupOffsetsResponseData> persisterInitialize(
-        InitializeShareGroupStateParameters request,
+        ShareGroupInitialization initialization,
         AlterShareGroupOffsetsResponseData response
     ) {
+        InitializeShareGroupStateParameters request = initialization.request();
         if (request.groupTopicPartitionData().topicsData().isEmpty()) {
             return CompletableFuture.completedFuture(response);
         }
@@ -1100,7 +1102,7 @@ public class GroupCoordinatorService implements GroupCoordinator {
             .handle((result, exp) -> {
                 if (exp == null) {
                     if (result.errorCounts().isEmpty()) {
-                        handlePersisterInitializeResponse(request.groupTopicPartitionData().groupId(), result, new ShareGroupHeartbeatResponseData());
+                        handlePersisterInitializeResponse(initialization, result, new ShareGroupHeartbeatResponseData());
                         return response;
                     } else {
                         return buildErrorResponse(response, result);
@@ -1179,27 +1181,25 @@ public class GroupCoordinatorService implements GroupCoordinator {
 
     // Visibility for testing
     CompletableFuture<ShareGroupHeartbeatResponseData> persisterInitialize(
-        InitializeShareGroupStateParameters request,
+        ShareGroupInitialization initialization,
         ShareGroupHeartbeatResponseData defaultResponse
     ) {
+        InitializeShareGroupStateParameters request = initialization.request();
         return persister.initializeState(request)
             .handle((response, exp) -> {
                 if (exp == null) {
-                    return handlePersisterInitializeResponse(request.groupTopicPartitionData().groupId(), response, defaultResponse);
+                    return handlePersisterInitializeResponse(initialization, response, defaultResponse);
                 }
                 GroupTopicPartitionData<PartitionStateData> gtp = request.groupTopicPartitionData();
                 log.error("Unable to initialize share group state {}, {}", gtp.groupId(), gtp.topicsData(), exp);
                 Errors error = Errors.forException(exp);
-                Map<Uuid, Set<Integer>> topicPartitionMap = new HashMap<>();
-                gtp.topicsData().forEach(topicData -> topicPartitionMap.computeIfAbsent(topicData.topicId(), k -> new HashSet<>())
-                    .addAll(topicData.partitions().stream().map(PartitionStateData::partition).collect(Collectors.toSet())));
-                return uninitializeShareGroupState(error, gtp.groupId(), topicPartitionMap);
+                return uninitializeShareGroupState(error, gtp.groupId(), initialization.startLeaderEpochs());
             })
             .thenCompose(resp -> resp);
     }
 
     private CompletableFuture<ShareGroupHeartbeatResponseData> handlePersisterInitializeResponse(
-        String groupId,
+        ShareGroupInitialization initialization,
         InitializeShareGroupStateResult persisterInitializeResult,
         ShareGroupHeartbeatResponseData defaultResponse
     ) {
@@ -1212,33 +1212,27 @@ public class GroupCoordinatorService implements GroupCoordinator {
             }
         }
 
-        Map<Uuid, Set<Integer>> topicPartitionMap = new HashMap<>();
-        for (TopicData<PartitionErrorData> topicData : persisterInitializeResult.topicsData()) {
-            topicPartitionMap.put(
-                topicData.topicId(),
-                topicData.partitions().stream().map(PartitionErrorData::partition).collect(Collectors.toSet())
-            );
-        }
-
+        String groupId = initialization.request().groupTopicPartitionData().groupId();
+        Map<TopicIdPartition, Integer> startLeaderEpochs = initialization.completedPartitions(persisterInitializeResult);
         if (persisterError.code() == Errors.NONE.code()) {
-            if (topicPartitionMap.isEmpty()) {
+            if (startLeaderEpochs.isEmpty()) {
                 return CompletableFuture.completedFuture(defaultResponse);
             }
-            return performShareGroupStateMetadataInitialize(groupId, topicPartitionMap, defaultResponse);
+            return performShareGroupStateMetadataInitialize(groupId, startLeaderEpochs, defaultResponse);
         }
         log.error("Received error while calling initialize state for {} on persister, errorCode: {}.", groupId, persisterError.code());
-        return uninitializeShareGroupState(persisterError, groupId, topicPartitionMap);
+        return uninitializeShareGroupState(persisterError, groupId, startLeaderEpochs);
     }
 
     private CompletableFuture<ShareGroupHeartbeatResponseData> uninitializeShareGroupState(
         Errors error,
         String groupId,
-        Map<Uuid, Set<Integer>> topicPartitionMap
+        Map<TopicIdPartition, Integer> startLeaderEpochs
     ) {
         return runtime.scheduleWriteOperation(
             "uninitialize-share-group-state",
             topicPartitionFor(groupId),
-            coordinator -> coordinator.uninitializeShareGroupState(groupId, topicPartitionMap)
+            coordinator -> coordinator.uninitializeShareGroupState(groupId, startLeaderEpochs)
         ).thenApply(__ -> new ShareGroupHeartbeatResponseData()
             .setErrorCode(error.code())
             .setErrorMessage(error.message())
@@ -1253,20 +1247,20 @@ public class GroupCoordinatorService implements GroupCoordinator {
 
     private CompletableFuture<ShareGroupHeartbeatResponseData> performShareGroupStateMetadataInitialize(
         String groupId,
-        Map<Uuid, Set<Integer>> topicPartitionMap,
+        Map<TopicIdPartition, Integer> startLeaderEpochs,
         ShareGroupHeartbeatResponseData defaultResponse
     ) {
         return runtime.scheduleWriteOperation(
             "initialize-share-group-state",
             topicPartitionFor(groupId),
-            coordinator -> coordinator.initializeShareGroupState(groupId, topicPartitionMap)
+            coordinator -> coordinator.initializeShareGroupState(groupId, startLeaderEpochs)
         ).handle((__, exp) -> {
             if (exp == null) {
                 return CompletableFuture.completedFuture(defaultResponse);
             }
             log.error("Unable to initialize share group state partition metadata for {}.", groupId, exp);
             Errors error = Errors.forException(exp);
-            return uninitializeShareGroupState(error, groupId, topicPartitionMap);
+            return uninitializeShareGroupState(error, groupId, startLeaderEpochs);
         }).thenCompose(resp -> resp);
     }
 

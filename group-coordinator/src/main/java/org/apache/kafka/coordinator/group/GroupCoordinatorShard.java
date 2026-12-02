@@ -126,8 +126,8 @@ import org.apache.kafka.coordinator.group.streams.StreamsGroupHeartbeatResult;
 import org.apache.kafka.server.authorizer.AuthorizableRequestContext;
 import org.apache.kafka.server.authorizer.Authorizer;
 import org.apache.kafka.server.common.ApiMessageAndVersion;
+import org.apache.kafka.server.common.TopicIdPartition;
 import org.apache.kafka.server.share.persister.DeleteShareGroupStateParameters;
-import org.apache.kafka.server.share.persister.InitializeShareGroupStateParameters;
 import org.apache.kafka.timeline.SnapshotRegistry;
 
 import org.slf4j.Logger;
@@ -503,10 +503,10 @@ public class GroupCoordinatorShard implements CoordinatorShard<CoordinatorRecord
      * @param context The request context.
      * @param request The actual ShareGroupHeartbeat request.
      *
-     * @return A Result containing a pair of ShareGroupHeartbeat response maybe InitializeShareGroupStateParameters
+     * @return A Result containing a pair of ShareGroupHeartbeat response and optional share-group initialization
      *         and a list of records to update the state machine.
      */
-    public CoordinatorResult<Map.Entry<ShareGroupHeartbeatResponseData, Optional<InitializeShareGroupStateParameters>>, CoordinatorRecord> shareGroupHeartbeat(
+    public CoordinatorResult<Map.Entry<ShareGroupHeartbeatResponseData, Optional<ShareGroupInitialization>>, CoordinatorRecord> shareGroupHeartbeat(
         AuthorizableRequestContext context,
         ShareGroupHeartbeatRequestData request
     ) {
@@ -518,30 +518,30 @@ public class GroupCoordinatorShard implements CoordinatorShard<CoordinatorRecord
      * corresponding to a share group heartbeat request.
      *
      * @param groupId The group id corresponding to the share group whose share partitions have been initialized.
-     * @param topicPartitionMap Map representing topic partition data to be added to the share state partition metadata.
+     * @param startLeaderEpochs partition incarnations from the initialization request.
      *
      * @return A Result containing coordinator records and Void response.
      */
     public CoordinatorResult<Void, CoordinatorRecord> initializeShareGroupState(
         String groupId,
-        Map<Uuid, Set<Integer>> topicPartitionMap
+        Map<TopicIdPartition, Integer> startLeaderEpochs
     ) {
-        return groupMetadataManager.initializeShareGroupState(groupId, topicPartitionMap);
+        return groupMetadataManager.initializeShareGroupState(groupId, startLeaderEpochs);
     }
 
     /**
      * Removes specific topic partitions from the initializing state for a share group. This is usually part of
      * shareGroupHeartbeat code flow, specifically, if there is a persister exception.
      * @param groupId The group id corresponding to the share group whose share partitions have been initialized.
-     * @param topicPartitionMap Map representing topic partition data to be cleaned from the share state partition metadata.
+     * @param startLeaderEpochs partition incarnations from the initialization request.
      *
      * @return A Result containing ShareGroupStatePartitionMetadata records and Void response.
      */
     public CoordinatorResult<Void, CoordinatorRecord> uninitializeShareGroupState(
         String groupId,
-        Map<Uuid, Set<Integer>> topicPartitionMap
+        Map<TopicIdPartition, Integer> startLeaderEpochs
     ) {
-        return groupMetadataManager.uninitializeShareGroupState(groupId, topicPartitionMap);
+        return groupMetadataManager.uninitializeShareGroupState(groupId, startLeaderEpochs);
     }
 
     /**
@@ -808,10 +808,10 @@ public class GroupCoordinatorShard implements CoordinatorShard<CoordinatorRecord
      *
      * @param groupId - The group ID
      * @param alterShareGroupOffsetsRequestData - The request data for AlterShareGroupOffsetsRequestData
-     * @return A Result containing a pair of AlterShareGroupOffsets InitializeShareGroupStateParameters
+     * @return A Result containing a pair of AlterShareGroupOffsets response and share-group initialization
      *         and a list of records to update the state machine.
      */
-    public CoordinatorResult<Map.Entry<AlterShareGroupOffsetsResponseData, InitializeShareGroupStateParameters>, CoordinatorRecord> alterShareGroupOffsets(
+    public CoordinatorResult<Map.Entry<AlterShareGroupOffsetsResponseData, ShareGroupInitialization>, CoordinatorRecord> alterShareGroupOffsets(
         String groupId,
         AlterShareGroupOffsetsRequestData alterShareGroupOffsetsRequestData
     ) {

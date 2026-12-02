@@ -100,6 +100,7 @@ import org.apache.kafka.image.MetadataDelta;
 import org.apache.kafka.image.MetadataImage;
 import org.apache.kafka.image.MetadataProvenance;
 import org.apache.kafka.server.authorizer.AuthorizableRequestContext;
+import org.apache.kafka.server.common.TopicIdPartition;
 import org.apache.kafka.server.common.TransactionVersion;
 import org.apache.kafka.server.record.BrokerCompressionType;
 import org.apache.kafka.server.share.persister.DefaultStatePersister;
@@ -5558,7 +5559,8 @@ public class GroupCoordinatorServiceTest {
             )
             .build();
 
-        assertEquals(defaultResponse, service.persisterInitialize(params, defaultResponse).getNow(null));
+        var initialization = new ShareGroupInitialization(params, Map.of(new TopicIdPartition(topicId, 0), 0));
+        assertEquals(defaultResponse, service.persisterInitialize(initialization, defaultResponse).getNow(null));
         verify(runtime, times(1)).scheduleWriteOperation(
             ArgumentMatchers.eq("initialize-share-group-state"),
             ArgumentMatchers.any(),
@@ -5604,7 +5606,8 @@ public class GroupCoordinatorServiceTest {
                     ))
             ).build();
 
-        assertEquals(Errors.forException(exp).code(), service.persisterInitialize(params, defaultResponse).getNow(null).errorCode());
+        var initialization = new ShareGroupInitialization(params, Map.of(new TopicIdPartition(topicId, 0), 0));
+        assertEquals(Errors.forException(exp).code(), service.persisterInitialize(initialization, defaultResponse).getNow(null).errorCode());
         verify(runtime, times(0)).scheduleWriteOperation(
             ArgumentMatchers.eq("initialize-share-group-state"),
             ArgumentMatchers.any(),
@@ -5665,7 +5668,8 @@ public class GroupCoordinatorServiceTest {
                     ))
             ).build();
 
-        assertEquals(Errors.TOPIC_AUTHORIZATION_FAILED.code(), service.persisterInitialize(params, defaultResponse).getNow(null).errorCode());
+        var initialization = new ShareGroupInitialization(params, Map.of(new TopicIdPartition(topicId, 0), 0, new TopicIdPartition(topicId, 1), 0));
+        assertEquals(Errors.TOPIC_AUTHORIZATION_FAILED.code(), service.persisterInitialize(initialization, defaultResponse).getNow(null).errorCode());
         verify(runtime, times(0)).scheduleWriteOperation(
             ArgumentMatchers.eq("initialize-share-group-state"),
             ArgumentMatchers.any(),
@@ -5732,7 +5736,8 @@ public class GroupCoordinatorServiceTest {
                     ))
             ).build();
 
-        assertEquals(Errors.forException(exp).code(), service.persisterInitialize(params, defaultResponse).getNow(null).errorCode());
+        var initialization = new ShareGroupInitialization(params, Map.of(new TopicIdPartition(topicId, 0), 0));
+        assertEquals(Errors.forException(exp).code(), service.persisterInitialize(initialization, defaultResponse).getNow(null).errorCode());
 
         verify(runtime, times(1)).scheduleWriteOperation(
             ArgumentMatchers.eq("initialize-share-group-state"),
@@ -5825,13 +5830,13 @@ public class GroupCoordinatorServiceTest {
 
         AlterShareGroupOffsetsResponseData data = new AlterShareGroupOffsetsResponseData();
 
-        Map.Entry<AlterShareGroupOffsetsResponseData, InitializeShareGroupStateParameters> alterShareGroupOffsetsIntermediate =
+        Map.Entry<AlterShareGroupOffsetsResponseData, ShareGroupInitialization> alterShareGroupOffsetsIntermediate =
             Map.entry(
                 new AlterShareGroupOffsetsResponseData()
                     .setResponses(new AlterShareGroupOffsetsResponseData.AlterShareGroupOffsetsResponseTopicCollection()),
-                new InitializeShareGroupStateParameters.Builder()
+                new ShareGroupInitialization(new InitializeShareGroupStateParameters.Builder()
                     .setGroupTopicPartitionData(new GroupTopicPartitionData<>("share-group", List.of()))
-                    .build());
+                    .build(), Map.of()));
 
         when(runtime.scheduleWriteOperation(
             ArgumentMatchers.eq("share-group-offsets-alter"),
@@ -5937,7 +5942,8 @@ public class GroupCoordinatorServiceTest {
             ArgumentMatchers.any()
         )).thenReturn(CompletableFuture.completedFuture(null));
 
-        assertEquals(defaultResponse, service.persisterInitialize(params, defaultResponse).getNow(null));
+        var initialization = new ShareGroupInitialization(params, Map.of(new TopicIdPartition(topicId, 0), 0));
+        assertEquals(defaultResponse, service.persisterInitialize(initialization, defaultResponse).getNow(null));
         verify(runtime, times(1)).scheduleWriteOperation(
             ArgumentMatchers.eq("initialize-share-group-state"),
             ArgumentMatchers.any(),
