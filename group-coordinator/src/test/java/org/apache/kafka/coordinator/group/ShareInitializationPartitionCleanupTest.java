@@ -18,6 +18,7 @@ package org.apache.kafka.coordinator.group;
 
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.metadata.PartitionDrainingRecord;
+import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
 import org.apache.kafka.common.utils.internals.LogContext;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorMetadataImage;
@@ -83,6 +84,30 @@ class ShareInitializationPartitionCleanupTest {
         assertEquals(Set.of(1), state.initializingTopics().get(TOPIC_ID).partitions());
         assertEquals(Set.of(OTHER_ID), state.deletingTopics());
         assertTrue(context.groupMetadataManager.cleanupRecreatedShareGroupPartitions(TOPIC_ID, Set.of(2)).isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void delayedInitializationSuccessMustNotMarkTheReplacementInitialized(boolean replacementPending) {
+        GroupMetadataManagerTestContext context = context();
+        // partition 2 had an outstanding initialization in the old incarnation.
+        context.replay(stateRecord(Set.of(2), Set.of(0)));
+        MetadataDelta delta = removedDelta();
+        delta.replay(new PartitionRecord().setTopicId(TOPIC_ID).setPartitionId(2)
+            .setReplicas(List.of(2, 3)).setLeaderEpoch(5).setStartLeaderEpoch(5));
+        update(context, delta);
+        context.groupMetadataManager.cleanupRecreatedShareGroupPartitions(TOPIC_ID, Set.of(2))
+            .forEach(context::replay);
+        assertEquals(Map.of(TOPIC_ID, Set.of(0)), context.groupMetadataManager.initializedShareGroupPartitions(GROUP));
+
+        if (replacementPending) {
+            context.replay(stateRecord(Set.of(2), Set.of(0)));
+        }
+
+        // complete the old persister request after recreation cleanup has already replayed.
+        context.groupMetadataManager.initializeShareGroupState(GROUP, Map.of(TOPIC_ID, Set.of(2)))
+            .records().forEach(context::replay);
+        assertEquals(Map.of(TOPIC_ID, Set.of(0)), context.groupMetadataManager.initializedShareGroupPartitions(GROUP));
     }
 
     @Test
