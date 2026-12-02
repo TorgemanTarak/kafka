@@ -171,6 +171,7 @@ import org.apache.kafka.coordinator.group.streams.topics.TopicConfigurationExcep
 import org.apache.kafka.coordinator.group.util.UpdatedMembersAndTargetAssignmentView;
 import org.apache.kafka.server.authorizer.AuthorizableRequestContext;
 import org.apache.kafka.server.authorizer.Authorizer;
+import org.apache.kafka.server.common.TopicIdPartition;
 import org.apache.kafka.server.share.persister.DeleteShareGroupStateParameters;
 import org.apache.kafka.server.share.persister.GroupTopicPartitionData;
 import org.apache.kafka.server.share.persister.InitializeShareGroupStateParameters;
@@ -2881,10 +2882,10 @@ public class GroupMetadataManager {
      * @param clientHost            The client host.
      * @param subscribedTopicNames  The list of subscribed topic names from the request or null.
      *
-     * @return A Result containing a pair of ShareGroupHeartbeat response and maybe InitializeShareGroupStateParameters
+     * @return A Result containing a pair of ShareGroupHeartbeat response and optional share-group initialization
      *         and a list of records to update the state machine.
      */
-    private CoordinatorResult<Map.Entry<ShareGroupHeartbeatResponseData, Optional<InitializeShareGroupStateParameters>>, CoordinatorRecord> shareGroupHeartbeat(
+    private CoordinatorResult<Map.Entry<ShareGroupHeartbeatResponseData, Optional<ShareGroupInitialization>>, CoordinatorRecord> shareGroupHeartbeat(
         String groupId,
         String memberId,
         int memberEpoch,
@@ -3127,7 +3128,7 @@ public class GroupMetadataManager {
      * @param subscriptionTopicNames  The subscription topic names for the share group.
      * @return An optional representing the persister initialize request.
      */
-    private Optional<InitializeShareGroupStateParameters> maybeCreateInitializeShareGroupStateRequest(
+    private Optional<ShareGroupInitialization> maybeCreateInitializeShareGroupStateRequest(
         String groupId,
         int groupEpoch,
         Set<String> subscriptionTopicNames,
@@ -3163,13 +3164,13 @@ public class GroupMetadataManager {
         return Optional.of(buildInitializeShareGroupStateRequest(groupId, groupEpoch, topicPartitionChangeMap, alreadyKnownTopics != null ? alreadyKnownTopics : Set.of()));
     }
 
-    private InitializeShareGroupStateParameters buildInitializeShareGroupStateRequest(
+    private ShareGroupInitialization buildInitializeShareGroupStateRequest(
         String groupId,
         int groupEpoch,
         Map<Uuid, InitMapValue> topicPartitions,
         Set<Uuid> alreadyKnownTopics
     ) {
-        return new InitializeShareGroupStateParameters.Builder().setGroupTopicPartitionData(
+        var request = new InitializeShareGroupStateParameters.Builder().setGroupTopicPartitionData(
             new GroupTopicPartitionData<>(groupId, topicPartitions.entrySet().stream()
                 .map(entry -> {
                     // New partitions of an already-known topic start at 0; brand-new topics use -1
@@ -3182,10 +3183,11 @@ public class GroupMetadataManager {
                             .toList());
                 }).toList()
             )).build();
+        return ShareGroupInitialization.capture(request, metadataImage);
     }
 
-    private InitializeShareGroupStateParameters buildInitializeShareGroupState(String groupId, int groupEpoch, Map<Uuid, Map<Integer, Long>> offsetByTopicPartitions) {
-        return new InitializeShareGroupStateParameters.Builder().setGroupTopicPartitionData(
+    private ShareGroupInitialization buildInitializeShareGroupState(String groupId, int groupEpoch, Map<Uuid, Map<Integer, Long>> offsetByTopicPartitions) {
+        var request = new InitializeShareGroupStateParameters.Builder().setGroupTopicPartitionData(
             new GroupTopicPartitionData<>(groupId, offsetByTopicPartitions.entrySet().stream()
                 .map(entry -> new TopicData<>(
                     entry.getKey(),
@@ -3194,6 +3196,7 @@ public class GroupMetadataManager {
                         .toList())
                 ).toList()
             )).build();
+        return ShareGroupInitialization.capture(request, metadataImage);
     }
 
     // Visibility for tests
@@ -5544,10 +5547,10 @@ public class GroupMetadataManager {
      * @param context The request context.
      * @param request The actual ShareGroupHeartbeat request.
      *
-     * @return A Result containing a pair of ShareGroupHeartbeat response and maybe InitializeShareGroupStateParameters
+     * @return A Result containing a pair of ShareGroupHeartbeat response and optional share-group initialization
      *         and a list of records to update the state machine.
      */
-    public CoordinatorResult<Map.Entry<ShareGroupHeartbeatResponseData, Optional<InitializeShareGroupStateParameters>>, CoordinatorRecord> shareGroupHeartbeat(
+    public CoordinatorResult<Map.Entry<ShareGroupHeartbeatResponseData, Optional<ShareGroupInitialization>>, CoordinatorRecord> shareGroupHeartbeat(
         AuthorizableRequestContext context,
         ShareGroupHeartbeatRequestData request
     ) throws ApiException {
@@ -5578,33 +5581,18 @@ public class GroupMetadataManager {
      * Handles an initialize share group state request. This is usually part of
      * shareGroupHeartbeat code flow.
      * @param groupId The group id corresponding to the share group whose share partitions have been initialized.
-     * @param topicPartitionMap Map representing topic partition data to be added to the share state partition metadata.
+     * @param startLeaderEpochs partition incarnations from the initialization request.
      *
      * @return A Result containing ShareGroupStatePartitionMetadata records and Void response.
      */
     public CoordinatorResult<Void, CoordinatorRecord> initializeShareGroupState(
         String groupId,
-        Map<Uuid, Set<Integer>> topicPartitionMap
+        Map<TopicIdPartition, Integer> startLeaderEpochs
     ) {
-        // Should be present
-        if (topicPartitionMap == null || topicPartitionMap.isEmpty()) {
-            return new CoordinatorResult<>(List.of(), null);
-        }
         if (!(groups.get(groupId) instanceof ShareGroup group)) {
             return new CoordinatorResult<>(List.of(), null);
         }
-
-        // The persister completes asynchronously. Metadata may have removed a partition or
-        // replaced its topic while the initialization request was in flight.
-        Map<Uuid, Set<Integer>> validTopicPartitions = new HashMap<>();
-        topicPartitionMap.forEach((topicId, partitions) -> metadataImage.topicMetadata(topicId).ifPresent(topic -> {
-            Set<Integer> validPartitions = partitions.stream()
-                .filter(partition -> partition >= 0 && partition < topic.partitionCount())
-                .collect(Collectors.toSet());
-            if (!validPartitions.isEmpty()) {
-                validTopicPartitions.put(topicId, validPartitions);
-            }
-        }));
+        Map<Uuid, Set<Integer>> validTopicPartitions = currentSharePartitions(startLeaderEpochs);
         if (validTopicPartitions.isEmpty()) {
             return new CoordinatorResult<>(List.of(), null);
         }
@@ -5655,15 +5643,16 @@ public class GroupMetadataManager {
      * Removes specific topic partitions from the initializing state for a share group. This is usually part of
      * shareGroupHeartbeat code flow, specifically, if there is a persister exception.
      * @param groupId The group id corresponding to the share group whose share partitions have been initialized.
-     * @param topicPartitionMap Map representing topic partition data to be cleaned from the share state partition metadata.
+     * @param startLeaderEpochs partition incarnations from the initialization request.
      *
      * @return A Result containing ShareGroupStatePartitionMetadata records and Void response.
      */
     public CoordinatorResult<Void, CoordinatorRecord> uninitializeShareGroupState(
         String groupId,
-        Map<Uuid, Set<Integer>> topicPartitionMap
+        Map<TopicIdPartition, Integer> startLeaderEpochs
     ) {
         ShareGroupStatePartitionMetadataInfo info = shareGroupStatePartitionMetadata.get(groupId);
+        Map<Uuid, Set<Integer>> topicPartitionMap = currentSharePartitions(startLeaderEpochs);
         if (info == null || info.initializingTopics().isEmpty() || topicPartitionMap.isEmpty()) {
             return new CoordinatorResult<>(List.of(), null);
         }
@@ -5696,6 +5685,18 @@ public class GroupMetadataManager {
             ),
             null
         );
+    }
+
+    private Map<Uuid, Set<Integer>> currentSharePartitions(Map<TopicIdPartition, Integer> startLeaderEpochs) {
+        if (startLeaderEpochs == null) return Map.of();
+        Map<Uuid, Set<Integer>> result = new HashMap<>();
+        startLeaderEpochs.forEach((id, epoch) -> metadataImage.topicMetadata(id.topicId()).ifPresent(topic -> {
+            int partition = id.partitionId();
+            if (partition >= 0 && partition < topic.partitionCount() && topic.partitionStartLeaderEpoch(partition) == epoch) {
+                result.computeIfAbsent(id.topicId(), ignored -> new HashSet<>()).add(partition);
+            }
+        }));
+        return result;
     }
 
     private Map<Uuid, String> attachTopicName(Set<Uuid> topicIds) {
@@ -9281,10 +9282,10 @@ public class GroupMetadataManager {
      * @param groupId   The group id from the request.
      * @param topics    The topic information for altering the share group's offsets from the request.
      *
-     * @return A Result containing a pair of ShareGroupHeartbeat response and maybe InitializeShareGroupStateParameters
+     * @return A Result containing a pair of AlterShareGroupOffsets response and share-group initialization
      *         and a list of records to update the state machine.
      */
-    public CoordinatorResult<Map.Entry<AlterShareGroupOffsetsResponseData, InitializeShareGroupStateParameters>, CoordinatorRecord> alterShareGroupOffsets(
+    public CoordinatorResult<Map.Entry<AlterShareGroupOffsetsResponseData, ShareGroupInitialization>, CoordinatorRecord> alterShareGroupOffsets(
         String groupId,
         AlterShareGroupOffsetsRequestData.AlterShareGroupOffsetsRequestTopicCollection topics
     ) throws ApiException {

@@ -17,8 +17,13 @@
 package org.apache.kafka.coordinator.group;
 
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.message.AlterShareGroupOffsetsRequestData.AlterShareGroupOffsetsRequestPartition;
+import org.apache.kafka.common.message.AlterShareGroupOffsetsRequestData.AlterShareGroupOffsetsRequestTopic;
+import org.apache.kafka.common.message.AlterShareGroupOffsetsRequestData.AlterShareGroupOffsetsRequestTopicCollection;
 import org.apache.kafka.common.metadata.PartitionDrainingRecord;
+import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
+import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.utils.internals.LogContext;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorMetadataImage;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorRecord;
@@ -31,6 +36,10 @@ import org.apache.kafka.coordinator.group.modern.share.ShareGroupBuilder;
 import org.apache.kafka.image.MetadataDelta;
 import org.apache.kafka.image.MetadataImage;
 import org.apache.kafka.image.MetadataProvenance;
+import org.apache.kafka.server.common.TopicIdPartition;
+import org.apache.kafka.server.share.persister.InitializeShareGroupStateResult;
+import org.apache.kafka.server.share.persister.PartitionFactory;
+import org.apache.kafka.server.share.persister.TopicData;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -85,6 +94,49 @@ class ShareInitializationPartitionCleanupTest {
         assertTrue(context.groupMetadataManager.cleanupRecreatedShareGroupPartitions(TOPIC_ID, Set.of(2)).isEmpty());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void delayedInitializationSuccessMustNotMarkTheReplacementInitialized(boolean replacementPending) {
+        GroupMetadataManagerTestContext context = context();
+        context.replay(stateRecord(Set.of(), Set.of(0)));
+        var oldRequest = beginInitialization(context);
+        MetadataDelta delta = removedDelta();
+        delta.replay(new PartitionRecord().setTopicId(TOPIC_ID).setPartitionId(2)
+            .setReplicas(List.of(2, 3)).setLeaderEpoch(6).setStartLeaderEpoch(5));
+        update(context, delta);
+        context.groupMetadataManager.cleanupRecreatedShareGroupPartitions(TOPIC_ID, Set.of(2))
+            .forEach(context::replay);
+
+        ShareGroupInitialization replacement = replacementPending ? beginInitialization(context) : null;
+
+        // the persister reports success for the old request after recreation cleanup has replayed.
+        var response = new InitializeShareGroupStateResult.Builder().setTopicsData(List.of(new TopicData<>(TOPIC_ID,
+            List.of(PartitionFactory.newPartitionErrorData(2, Errors.NONE.code(), null))))).build();
+        var completed = oldRequest.completedPartitions(response);
+        assertEquals(Map.of(new TopicIdPartition(TOPIC_ID, 2), 0), completed);
+        assertTrue(context.groupMetadataManager.initializeShareGroupState(GROUP, completed)
+            .records().isEmpty());
+        assertEquals(Map.of(TOPIC_ID, Set.of(0)), context.groupMetadataManager.initializedShareGroupPartitions(GROUP));
+        assertTrue(context.groupMetadataManager.uninitializeShareGroupState(GROUP, oldRequest.startLeaderEpochs())
+            .records().isEmpty());
+
+        if (replacement == null) {
+            replacement = beginInitialization(context);
+        }
+        context.groupMetadataManager.initializeShareGroupState(GROUP, replacement.completedPartitions(response))
+            .records().forEach(context::replay);
+        assertEquals(Map.of(TOPIC_ID, Set.of(0, 2)), context.groupMetadataManager.initializedShareGroupPartitions(GROUP));
+    }
+
+    private static ShareGroupInitialization beginInitialization(GroupMetadataManagerTestContext context) {
+        var topics = new AlterShareGroupOffsetsRequestTopicCollection();
+        topics.add(new AlterShareGroupOffsetsRequestTopic().setTopicName(TOPIC)
+            .setPartitions(List.of(new AlterShareGroupOffsetsRequestPartition().setPartitionIndex(2).setStartOffset(0))));
+        var result = context.groupMetadataManager.alterShareGroupOffsets(GROUP, topics);
+        result.records().forEach(context::replay);
+        return result.response().getValue();
+    }
+
     @Test
     void rollbackLeavesInitializationCleanupEligibleForRetry() {
         GroupMetadataManagerTestContext context = context();
@@ -111,12 +163,13 @@ class ShareInitializationPartitionCleanupTest {
         }
 
         context.groupMetadataManager.initializeShareGroupState(GROUP,
-            Map.of(TOPIC_ID, Set.of(1, 2), new Uuid(89L, 97L), Set.of(0)))
+            Map.of(new TopicIdPartition(TOPIC_ID, 1), 0, new TopicIdPartition(TOPIC_ID, 2), 0,
+                new TopicIdPartition(new Uuid(89L, 97L), 0), 0))
             .records().forEach(context::replay);
 
         assertEquals(Map.of(TOPIC_ID, Set.of(0, 1)), context.groupMetadataManager.initializedShareGroupPartitions(GROUP));
         assertTrue(context.groupMetadataManager.shareGroupStatePartitionMetadata().get(GROUP).initializingTopics().isEmpty());
-        assertTrue(context.groupMetadataManager.initializeShareGroupState(GROUP, Map.of(TOPIC_ID, Set.of(2)))
+        assertTrue(context.groupMetadataManager.initializeShareGroupState(GROUP, Map.of(new TopicIdPartition(TOPIC_ID, 2), 0))
             .records().isEmpty());
     }
 
@@ -125,7 +178,7 @@ class ShareInitializationPartitionCleanupTest {
         GroupMetadataManagerTestContext context = context();
         context.groupMetadataManager.onMetadataUpdate(CoordinatorMetadataImage.EMPTY.emptyDelta(), CoordinatorMetadataImage.EMPTY);
         assertTrue(context.groupMetadataManager.cleanupDeletedShareGroupPartitions().isEmpty());
-        assertTrue(context.groupMetadataManager.initializeShareGroupState(GROUP, Map.of(TOPIC_ID, Set.of(1))).records().isEmpty());
+        assertTrue(context.groupMetadataManager.initializeShareGroupState(GROUP, Map.of(new TopicIdPartition(TOPIC_ID, 1), 0)).records().isEmpty());
         CoordinatorMetadataImage recreated = new MetadataImageBuilder().addTopic(new Uuid(101L, 103L), TOPIC, 1)
             .buildCoordinatorMetadataImage();
         context.groupMetadataManager.onMetadataUpdate(recreated.emptyDelta(), recreated);
@@ -141,7 +194,7 @@ class ShareInitializationPartitionCleanupTest {
         draining.replay(new PartitionDrainingRecord().setTopicId(TOPIC_ID).setPartitionId(2).setDeadlineMs(1000L));
         update(context, draining);
         assertTrue(context.groupMetadataManager.cleanupDeletedShareGroupPartitions().isEmpty());
-        context.groupMetadataManager.initializeShareGroupState(GROUP, Map.of(TOPIC_ID, Set.of(2)))
+        context.groupMetadataManager.initializeShareGroupState(GROUP, Map.of(new TopicIdPartition(TOPIC_ID, 2), 0))
             .records().forEach(context::replay);
         MetadataDelta reopened = new MetadataDelta.Builder().setImage(draining.apply(MetadataProvenance.EMPTY)).build();
         reopened.replay(new PartitionDrainingRecord().setTopicId(TOPIC_ID).setPartitionId(2).setDeadlineMs(-1L));
