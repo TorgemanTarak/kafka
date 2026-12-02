@@ -30,6 +30,9 @@
   <allow pkg="javax.net.ssl" />
   <allow pkg="javax.security" />
 
+  <!-- reuse the exact byte hash used by kafka keyed producer routing. -->
+  <allow class="org.apache.kafka.common.utils.Utils" />
+
   <!-- public API-->
   <allow pkg="org.apache.kafka.clients.consumer" />
   <allow pkg="org.apache.kafka.clients.producer" />
